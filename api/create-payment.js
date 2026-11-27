@@ -1,42 +1,70 @@
-import crypto from "crypto";
-
+// api/create-payment.js (PhonePe V2 OAuth + Full CORS Support)
 export default async function handler(req, res) {
-  const { txnId, name, pkg, slot } = req.query;
-  const merchantId = process.env.PHONEPE_MERCHANT_ID;
-  const saltKey = process.env.PHONEPE_SALT_KEY;
-  const saltIndex = process.env.PHONEPE_SALT_INDEX || "1";
+  // Allow your Hostinger Website, Android App & Preview to connect freely
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
 
-  const path = `/pg/v1/status/${merchantId}/${txnId}`;
-  const sha256 = crypto.createHash("sha256").update(path + saltKey).digest("hex");
-  const xVerify = `${sha256}###${saltIndex}`;
+  if (req.method === "OPTIONS") {
+    return res.status(200).end();
+  }
 
-  const statusRes = await fetch(`https://api.phonepe.com/apis/hermes${path}`, {
-    headers: {
-      "Content-Type": "application/json",
-      "X-VERIFY": xVerify,
-      "X-MERCHANT-ID": merchantId
+  if (req.method !== "POST") {
+    return res.status(405).json({ error: "Method not allowed" });
+  }
+
+  try {
+    const { name, phone, packageType, slot } = req.body || {};
+    const amountInPaise = packageType === "1000" ? 100000 : 50100;
+    const merchantOrderId = "JUK" + Date.now() + Math.floor(Math.random() * 1000);
+
+    // Step 1: Get PhonePe V2 OAuth Token
+    const tokenParams = new URLSearchParams();
+    tokenParams.append("client_id", process.env.PHONEPE_CLIENT_ID);
+    tokenParams.append("client_version", process.env.PHONEPE_CLIENT_VERSION || "1");
+    tokenParams.append("client_secret", process.env.PHONEPE_CLIENT_SECRET);
+    tokenParams.append("grant_type", "client_credentials");
+
+    const tokenRes = await fetch("https://api.phonepe.com/apis/identity-manager/v1/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: tokenParams.toString()
+    });
+
+    const tokenData = await tokenRes.json();
+    if (!tokenData.access_token) {
+      return res.status(400).json({ error: "PhonePe Auth Failed", details: tokenData });
     }
-  });
 
-  const statusData = await statusRes.json();
+    // Step 2: Create PhonePe Checkout Session
+    const redirectUrl = `https://jyotish-phonepe-backend.vercel.app/api/verify-payment?orderId=${merchantOrderId}&name=${encodeURIComponent(name || "Client")}&pkg=${packageType}&slot=${encodeURIComponent(slot || "Next Available")}`;
 
-  if (statusData.success && statusData.code === "PAYMENT_SUCCESS") {
-    const packageName = pkg === "1000"
-      ? "Astrological Solution & Consultancy (₹1,000)"
-      : "Tantra Kriya Consultation (₹501)";
-    const phonepeRef = statusData.data?.transactionId || txnId;
+    const payRes = await fetch("https://api.phonepe.com/apis/pg/checkout/v2/pay", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `O-Bearer ${tokenData.access_token}`
+      },
+      body: JSON.stringify({
+        merchantOrderId,
+        amount: amountInPaise,
+        paymentFlow: {
+          type: "PG_CHECKOUT",
+          merchantUrls: { redirectUrl }
+        }
+      })
+    });
 
-    const waMessage =
-      `Namaste Jyotish Uttam Kumar, my consultation payment is VERIFIED & COMPLETED!%0A` +
-      `• Package: ${encodeURIComponent(packageName)}%0A` +
-      `• PhonePe Ref ID: ${encodeURIComponent(phonepeRef)}%0A` +
-      `• Name: ${encodeURIComponent(name || "Client")}%0A` +
-      `• Preferred Slot: ${encodeURIComponent(slot || "Next Available")}`;
-
-    return res.redirect(302, `https://wa.me/916295499486?text=${waMessage}`);
-  } else {
-    return res.status(400).send(
-      "<h2>Payment Not Completed or Failed. Please return to the Jyotish Uttam Kumar app and try again.</h2>"
-    );
+    const payData = await payRes.json();
+    if (payData.redirectUrl) {
+      return res.status(200).json({
+        checkoutUrl: payData.redirectUrl,
+        merchantOrderId
+      });
+    } else {
+      return res.status(400).json({ error: "PhonePe Checkout Error", details: payData });
+    }
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
 }
